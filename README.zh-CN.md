@@ -11,7 +11,7 @@
 - **缓存迁移** — 插件把宿主进程的 `TEMP`/`TMP`（因而也包括 `os.tmpdir()` 与其子进程）重定向到 `<cacheRoot>/temp`，新会话快照不再落到系统盘。
 - **白名单清理** — 只有匹配 `dsh-workspace-changes-*/objects/<2 位 hex>/tmp_obj_<6 位>` 的文件可被删除。`captures/`、sha1 对象、锁文件、会话、配置与凭据永不被触碰。
 - **双闸门** — 天数（默认 14 天）与配额（缓存超过 50 GiB 时按最旧优先降到 80%）。旧 `%TEMP%/dsh-workspace-changes-*` 目录单独处理，最小年龄 24 小时。
-- **归档会话** — 列出已归档会话、预览删除计划，再连带（或不带）附件与投影缓存一起删除。删除走宿主自己的注册表 API；活跃会话一律拒绝。
+- **归档会话** — 列出已归档会话、预览删除计划，再连带（或不带）附件与投影缓存一起删除。在线删除优先走宿主官方 `workspaceRegistry.deleteSession()`；已归档但仍在内存中的会话由宿主停止并释放后删除，若仍被活动写入句柄占用则明确失败，不会强行绕过。
 - **工作区根** — 报告并（可选）清理配置的临时/归档目录的直接子项，过期判定用每棵子树的最新 mtime。归档根在显式开启前只报告不删除。
 - **系统缓存** — 固定清单覆盖 DSH 临时根之外的可再生缓存：DSH 更新包、旧版更新器目录、`~/.dsh/plugin-updates`、`~/.dsh/cache`、Electron 缓存（`Cache`、`Code Cache`、`GPUCache`、Dawn 系列）、GPU 着色器缓存（`D3DSCache`、NVIDIA `DXCache`）以及 `%TEMP%` 下的 `dsh-*` 空目录。只手动触发；按天数闸门（默认 7 天）；更新包默认保留，只有 `allowUpdaterCleanup:true` **且** pending 包版本不高于已安装版本时才删。
 - **设置页** — 设置下新增「缓存清理」区，含概览、缓存、工作区、归档会话、系统缓存与清理选项；面板先出界面，后台扫描完成后自动填入。
@@ -126,7 +126,7 @@ node bin/dsh-cache-clean.mjs --system-clean --apply --confirm
 
 - 临时目录归属是**按创建时间窗推断**的，宿主并不存储该信息；报告会标 `confidence: "time-window"`。
 - 附件与投影缓存的归属是精确的：被保留会话引用的共享附件永不删除。
-- 宿主没有会话删除 API；删除做法是先删日志目录，再用 `unarchiveSession` 并在工作区注册表上 detach。未被跟踪的 ghost 会话没有注册表条目可清。
+- 在线宿主提供 `workspaceRegistry.deleteSession()` 时，删除由宿主同步清理会话历史、header 索引、工作区槽位、归档/固定集合；旧版宿主或离线 CLI 才回退到先删日志、再用 `unarchiveSession` 并在工作区注册表上 detach。被活动写入句柄占用的会话会明确失败；未被跟踪的 ghost 会话没有注册表条目可清。
 - 设置页访问的是 `/api/cache-cleaner.api`（宿主半注册的 Fetch 路由）。即便路由存在，直接无凭据 HTTP 探测也会被宿主的浏览器鉴权围栏挡成 `401`；验证要在浏览器里带着签名 cookie 做。
 - 清理会校验可用空间是否真的增加；若系统的删除实现是把文件移入回收站，报告会给出警告而不是宣称成功。
 - 系统缓存清单固定在代码里。目录不存在时报告 `exists:false`，不算错误；CLI 没有宿主配置，更新包条目会报告 `INSTALLED_VERSION_UNKNOWN` 并保持不动。

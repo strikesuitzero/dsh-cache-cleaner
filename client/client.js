@@ -363,6 +363,7 @@ window.__ModuleLoader__.load({
           'targets=' + ((plan.targets || []).length) + ' totalBytes=' + formatBytes((plan.totals && plan.totals.totalBytes) || 0),
           'deleted sessions=' + (deleted.sessions || 0) + ' bytes=' + formatBytes(deleted.bytes || 0),
           'projcache=' + (deleted.projcacheFiles || 0) + ' attachments=' + (deleted.attachments || 0) + ' tempDirs=' + (deleted.tempDirs || 0),
+          'failed=' + ((data.skipped || []).length),
         ];
       }
       if (action === 'system-clean') {
@@ -395,6 +396,7 @@ window.__ModuleLoader__.load({
     function Panel(props) {
       const api = props.api;
       const t = props.t;
+      const refreshSessions = props.refreshSessions;
 
       const [view, setView] = React.useState({ loading: true, error: null, data: null });
       const [sections, setSections] = React.useState({ sizes: 'idle', workspace: 'idle', conversations: 'idle', system: 'idle' });
@@ -531,7 +533,23 @@ window.__ModuleLoader__.load({
           const json = await api(action, params || {});
           if (!alive.current) return;
           setOutcome({ action, json });
-          if (json && json.ok === true && action !== 'status') await load();
+          if (json && json.ok === true && action !== 'status') {
+            if (
+              action === 'conversation-delete' &&
+              params &&
+              params.apply === true &&
+              typeof refreshSessions === 'function'
+            ) {
+              try {
+                await refreshSessions();
+              } catch (error) {
+                if (typeof console !== 'undefined' && typeof console.warn === 'function') {
+                  console.warn('[dsh-cache-cleaner] 刷新 DSH 会话列表失败', error);
+                }
+              }
+            }
+            await load();
+          }
         } catch (error) {
           if (alive.current) {
             setOutcome({ action, json: { ok: false, error: { code: 'TRANSPORT', message: (error && error.message) || String(error) } } });
@@ -1627,6 +1645,17 @@ window.__ModuleLoader__.load({
           return { ok: false, error: { code: 'BAD_RESPONSE', message: (error && error.message) || String(error) } };
         }
       };
+      async function refreshSessions() {
+        try {
+          const sessions =
+            (typeof ctx.get === 'function' ? ctx.get('sessions') : undefined) || ctx.sessions;
+          if (sessions && typeof sessions.refresh === 'function') await sessions.refresh();
+        } catch (error) {
+          if (typeof console !== 'undefined' && typeof console.warn === 'function') {
+            console.warn('[dsh-cache-cleaner] 刷新 DSH 会话列表失败', error);
+          }
+        }
+      }
 
       ctx.slots.inject('settings.section', function () {
         return ctx.slots.register(
@@ -1639,12 +1668,12 @@ window.__ModuleLoader__.load({
             },
           },
           function (props) {
-            return h(Panel, Object.assign({}, props, { api: api, t: t }));
+            return h(Panel, Object.assign({}, props, { api: api, t: t, refreshSessions: refreshSessions }));
           },
         );
       });
     }
 
-    return { inject: ['slots', 'locale'], apply: apply };
+    return { inject: ['slots', 'locale', 'sessions'], apply: apply };
   },
 });
