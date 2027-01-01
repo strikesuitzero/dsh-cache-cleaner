@@ -383,8 +383,12 @@ function registryService(ctx) {
 /**
  * 归档状态清理适配器：只调官方 API（unarchiveSession / entity.detachSession），
  * 绝不直接读写 workspace.json。服务不可用时返回 null，由 apply 降级为 warning。
+ *
+ * 当前 Workspace 实体的 sessionIds 是 getter，旧实现读取的 entity.record.sessionIds
+ * 并不存在，导致 detachSession 永远不会执行。这里兼容当前 getter 与旧版 record 字段，
+ * 并优先用 resolveBySession 定位归属（包括已被过滤出列表的幽灵会话）。
  */
-function createRegistryAdapter(ctx, log) {
+export function createRegistryAdapter(ctx, log) {
   const registry = registryService(ctx);
   if (
     !registry ||
@@ -394,19 +398,33 @@ function createRegistryAdapter(ctx, log) {
     log.warn('[cache-cleaner] workspaceRegistry 不可用：删除会话时只删文件、不清归档状态');
     return null;
   }
-  return {
+  const adapter = {
     async unarchive(sessionId) {
       await registry.unarchiveSession(sessionId);
     },
     async detachWorkspaceSlot(sessionId) {
+      const targets = new Set();
+      if (typeof registry.resolveBySession === 'function') {
+        const owner = registry.resolveBySession(sessionId);
+        if (owner) targets.add(owner);
+      }
       for (const entity of registry.list()) {
-        const sessionIds = entity?.record?.sessionIds;
-        if (Array.isArray(sessionIds) && sessionIds.includes(sessionId)) {
-          await entity.detachSession(sessionId);
+        const currentIds = entity?.sessionIds;
+        const legacyIds = entity?.record?.sessionIds;
+        if (
+          (Array.isArray(currentIds) && currentIds.includes(sessionId)) ||
+          (Array.isArray(legacyIds) && legacyIds.includes(sessionId))
+        ) {
+          targets.add(entity);
         }
       }
+      for (const entity of targets) await entity.detachSession(sessionId);
     },
   };
+  if (typeof registry.deleteSession === 'function') {
+    adapter.deleteSession = (sessionId) => registry.deleteSession(sessionId);
+  }
+  return adapter;
 }
 
 /** 会话是否仍活在内存里（S2：活跃会话拒绝删除）。 */
@@ -504,6 +522,7 @@ function presentPlan(plan) {
       logPaths: target.logPaths ?? [],
       dir: target.dir ?? null,
       isGhost: Boolean(target.isGhost),
+      live: target.live === true,
       sizeBytes: target.sizeBytes ?? 0,
       children: target.children ?? [],
       blocked: target.blocked ?? null,
@@ -873,6 +892,8 @@ export async function apply(ctx, config) {
       };
     }
     try {
+      const registry = createRegistryAdapter(ctx, log);
+      const allowLiveDelete = Boolean(registry && typeof registry.deleteSession === 'function');
       const plan = await planConversationDeletion({
         dshHome,
         sessionIds: hasIds ? input.sessionIds.filter((id) => typeof id === 'string' && id) : null,
@@ -884,6 +905,7 @@ export async function apply(ctx, config) {
         legacyTempDirs: Array.isArray(cfg.legacyTempDirs) ? cfg.legacyTempDirs : [],
         cacheTempDir: tempRoot,
         isLive: (sessionId) => hasLiveSession(ctx, sessionId),
+        allowLiveDelete,
       });
       const summary = presentPlan(plan);
       if (!apply) {
@@ -902,7 +924,6 @@ export async function apply(ctx, config) {
           data: { ok: true, apply: false, reportPath: dry.reportPath, plan: summary, warnings: dry.warnings },
         };
       }
-      const registry = createRegistryAdapter(ctx, log);
       const result = await applyConversationDeletion(plan, {
         registry,
         reportPath: conversationReportPath('apply'),
@@ -912,6 +933,32 @@ export async function apply(ctx, config) {
         `[cache-cleaner] conversation_delete 完成：删除 ${result.deleted.sessions} 个会话 / ` +
           `${formatBytes(result.deleted.bytes)}，报告 ${result.reportPath ?? '(未写)'}`,
       );
+      if (result.ok !== true) {
+        const failures = (result.skipped ?? [])
+          .slice(0, 6)
+          .map((entry) => {
+            const subject = entry.id ?? entry.path ?? '?';
+            const reason = entry.reason ?? 'failed';
+            const detail = entry.error ?? entry.details?.reason ?? '';
+            return `${subject}: ${reason}${detail ? ` (${detail})` : ''}`;
+          })
+          .join('; ');
+        return {
+          ok: false,
+          error: {
+            code: 'CONVERSATION_DELETE_FAILED',
+            message: `删除未完成：${failures || '部分目标被阻止或删除失败'}`,
+            details: {
+              ok: false,
+              deleted: result.deleted,
+              skipped: (result.skipped ?? []).slice(0, 50),
+              warnings: (result.warnings ?? []).slice(0, 50),
+              reportPath: result.reportPath ?? null,
+              plan: summary,
+            },
+          },
+        };
+      }
       return { ok: true, data: { apply: true, ...result, plan: summary } };
     } catch (error) {
       return { ok: false, error: { code: 'CONVERSATION_DELETE_FAILED', message: error?.message || String(error) } };
@@ -1551,7 +1598,7 @@ export async function apply(ctx, config) {
     try {
       tools.register({
         name: 'conversation_delete',
-        description: 'Delete archived DSH sessions (session logs only by default; includeArtifacts:true also removes attachment objects and the projection cache; includeTempDirs:true also removes temp snapshot dirs inferred by time window). Dry-run by default (apply:false) — plan only, no writes; apply:true requires confirm:true. Only archived, inactive sessions qualify; subagent sessions cascade by default (cascade:true).\n删除已归档的 DSH 会话（默认只删会话日志；includeArtifacts:true 连同附件对象与投影缓存一起删；includeTempDirs:true 再连同时间窗推断的临时快照目录）。默认 dry-run（apply:false）只返回计划、零写入；apply:true 必须同时 confirm:true。只允许删除已归档且不活跃的会话；级联删除子会话（cascade，默认 true）。',
+        description: 'Delete archived DSH sessions (session logs only by default; includeArtifacts:true also removes attachment objects and the projection cache; includeTempDirs:true also removes temp snapshot dirs inferred by time window). Dry-run by default (apply:false) — plan only, no writes; apply:true requires confirm:true. Only archived sessions qualify; when available, the official workspaceRegistry.deleteSession() stops and deletes live archived sessions, otherwise live sessions are refused; subagent sessions cascade by default (cascade:true).\n删除已归档的 DSH 会话（默认只删会话日志；includeArtifacts:true 连同附件对象与投影缓存一起删；includeTempDirs:true 再连同时间窗推断的临时快照目录）。默认 dry-run（apply:false）只返回计划、零写入；apply:true 必须同时 confirm:true。只允许删除已归档的会话；宿主提供官方 workspaceRegistry.deleteSession() 时，会由宿主停止并删除仍活跃的已归档会话，否则活跃会话会被拒绝；级联删除子会话（cascade，默认 true）。',
         parameters: {
           type: 'object',
           properties: {
